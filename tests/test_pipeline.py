@@ -1,12 +1,14 @@
-"""Offline tests: the real embedding model is replaced by a tiny hashing embedder."""
+"""Use deterministic fake embeddings so the tests run without network access."""
 import hashlib
+import json
 import math
 import re
+from types import SimpleNamespace
 
 import pymupdf as fitz
 import pytest
 
-from rag import agent, config, embeddings
+from rag import agent, config, embeddings, pipeline
 from rag.chunking import chunk_documents
 from rag.generation import build_prompt, cited_ranks, is_refusal
 from rag.loader import load_documents
@@ -39,7 +41,16 @@ def corpus(tmp_path, monkeypatch):
         page.insert_textbox(fitz.Rect(40, 40, 550, 800), body, fontsize=11)
     pdf.save(docs / "demo.pdf")
     monkeypatch.setattr(config, "CHROMA_DIR", tmp_path / "chroma")
-    monkeypatch.setattr(embeddings, "embed_passages", lambda ts, batch_size=32: [fake_vec(t) for t in ts])
+
+    def fake_embed_passages(texts, batch_size=32):
+        assert batch_size == 32
+        return [fake_vec(text) for text in texts]
+
+    monkeypatch.setattr(
+        embeddings,
+        "embed_passages",
+        fake_embed_passages,
+    )
     monkeypatch.setattr(embeddings, "embed_query", fake_vec)
     return docs
 
@@ -79,64 +90,145 @@ def test_prompt_and_refusal_helpers():
     assert cited_ranks("See [1] and [3][3].") == {1, 3}
 
 
-def test_agent_retries_with_refined_query_and_deduplicates(monkeypatch):
+def test_agent_answers_from_first_search_in_one_model_call(monkeypatch):
     first = [
         {"rank": 1, "source": "a.pdf", "page": 1, "chunk_id": "a1",
-         "text": "first", "score": 0.8},
-        {"rank": 2, "source": "a.pdf", "page": 2, "chunk_id": "a2",
-         "text": "second", "score": 0.7},
+         "text": "Eight heads.", "score": 0.8},
     ]
-    retry = [
-        {"rank": 1, "source": "a.pdf", "page": 1, "chunk_id": "a1",
-         "text": "first", "score": 0.9},
-        {"rank": 2, "source": "b.pdf", "page": 4, "chunk_id": "b4",
-         "text": "third", "score": 0.75},
-    ]
-    calls = []
+    requests = []
+
+    def fake_create(**kwargs):
+        requests.append(kwargs)
+        message = SimpleNamespace(content="Eight [1].", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
+    )
 
     def fake_retrieve(query, k):
-        calls.append(query)
-        return first if len(calls) == 1 else retry
+        assert (query, k) == ("question", 1)
+        return first
+
+    def fake_client(api_key):
+        assert api_key == "test-key"
+        return client
 
     monkeypatch.setattr(agent, "retrieve", fake_retrieve)
-    monkeypatch.setattr(
-        agent,
-        "decide_retrieval_action",
-        lambda question, chunks, api_key: {
-            "action": "search_again",
-            "query": "focused query",
-            "reason": "The passages are incomplete.",
-        },
-    )
+    monkeypatch.setattr(agent, "_client", fake_client)
 
-    chunks, trace = agent.retrieve_with_agent("original question", k=2)
+    result = agent.agentic_answer("question", k=1, api_key="test-key")
 
-    assert calls == ["original question", "focused query"]
-    assert [chunk["chunk_id"] for chunk in chunks] == ["a1", "b4", "a2"]
-    assert [chunk["rank"] for chunk in chunks] == [1, 2, 3]
-    assert len(trace) == 3 and trace[-1]["query"] == "focused query"
+    assert len(requests) == 1
+    assert requests[0]["tools"][0]["function"]["name"] == "search_corpus"
+    assert result["answer"] == "Eight [1]."
+    assert result["agent_trace"][-1]["action"] == "answer"
 
 
-def test_agent_can_continue_without_retry(monkeypatch):
-    chunks = [
+def test_agent_retries_once_and_keeps_citation_ranks_stable(monkeypatch):
+    first = [
         {"rank": 1, "source": "a.pdf", "page": 1, "chunk_id": "a1",
-         "text": "evidence", "score": 0.8},
+         "text": "first evidence", "score": 0.8},
     ]
-    calls = []
-    monkeypatch.setattr(
-        agent, "retrieve", lambda query, k: calls.append(query) or chunks
+    retry = [
+        {"rank": 1, "source": "b.pdf", "page": 4, "chunk_id": "b4",
+         "text": "new evidence", "score": 0.75},
+    ]
+    queries = []
+    requests = []
+    tool_call = SimpleNamespace(
+        id="call-1",
+        function=SimpleNamespace(
+            name="search_corpus",
+            arguments='{"query":"focused query"}',
+        ),
     )
-    monkeypatch.setattr(
-        agent,
-        "decide_retrieval_action",
-        lambda question, chunks, api_key: {
-            "action": "answer",
-            "reason": "Evidence found.",
-        },
+    messages = [
+        SimpleNamespace(content=None, tool_calls=[tool_call]),
+        SimpleNamespace(content="Answer [2].", tool_calls=None),
+    ]
+
+    def fake_create(**kwargs):
+        requests.append(kwargs)
+        message = messages.pop(0)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
     )
 
-    result, trace = agent.retrieve_with_agent("question", k=1)
+    def fake_retrieve(query, k):
+        assert k == 1
+        queries.append(query)
+        return first if len(queries) == 1 else retry
 
-    assert calls == ["question"]
-    assert result[0]["rank"] == 1
-    assert trace[-1]["action"] == "answer"
+    def fake_client(api_key):
+        assert api_key == "test-key"
+        return client
+
+    monkeypatch.setattr(agent, "retrieve", fake_retrieve)
+    monkeypatch.setattr(agent, "_client", fake_client)
+
+    result = agent.agentic_answer("question", k=1, api_key="test-key")
+
+    assert queries == ["question", "focused query"]
+    assert len(requests) == 2 and "tools" not in requests[1]
+    assert [chunk["rank"] for chunk in result["chunks"]] == [1, 2]
+    tool_result = json.loads(requests[1]["messages"][-1]["content"])
+    assert [chunk["rank"] for chunk in tool_result["results"]] == [1, 2]
+    assert result["answer"] == "Answer [2]."
+    assert result["agent_trace"][-1]["action"] == "answer"
+
+
+def test_pipeline_shows_the_source_cited_by_the_agent(monkeypatch):
+    chunks = [
+        {
+            "rank": 1,
+            "source": "attention_is_all_you_need.pdf",
+            "page": 5,
+            "chunk_id": "paper-page-five",
+            "text": "The base model uses eight heads.",
+            "score": 0.99,
+        }
+    ]
+    def fake_agentic_answer(question, k, api_key):
+        assert (question, k, api_key) == ("How many heads?", 1, "test-key")
+        return {
+            "answer": "It uses eight heads [1].",
+            "chunks": chunks,
+            "agent_trace": [{"action": "answer"}],
+            "prompt": "diagnostic",
+        }
+
+    monkeypatch.setattr(pipeline, "agentic_answer", fake_agentic_answer)
+
+    result = pipeline.ask("How many heads?", k=1, api_key="test-key")
+
+    assert result["answer"] == "It uses eight heads [1]."
+    assert result["sources"] == [("attention_is_all_you_need.pdf", 5)]
+    assert result["agent_trace"] == [{"action": "answer"}]
+
+
+def test_query_embedding_is_reused(monkeypatch):
+    class FakeModel:
+        calls = 0
+
+        def encode(self, text, normalize_embeddings):
+            assert text == "query: repeated performance test question"
+            assert normalize_embeddings
+            self.calls += 1
+            return [0.25, 0.75]
+
+    model = FakeModel()
+
+    def fake_get_model(model_name=None):
+        assert model_name == config.EMBEDDING_MODEL
+        return model
+
+    monkeypatch.setattr(embeddings, "get_model", fake_get_model)
+
+    first = embeddings.embed_query("repeated performance test question")
+    second = embeddings.embed_query("repeated performance test question")
+
+    assert first == second == [0.25, 0.75]
+    assert model.calls == 1

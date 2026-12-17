@@ -1,11 +1,18 @@
 """Step 5 - Indexing & storage (ChromaDB, persistent, cosine / HNSW index)."""
+from functools import lru_cache
+
 import chromadb
 
 from rag import config
 
 
+@lru_cache(maxsize=4)
+def _client_for_path(path: str):
+    return chromadb.PersistentClient(path=path)
+
+
 def get_client():
-    return chromadb.PersistentClient(path=str(config.CHROMA_DIR))
+    return _client_for_path(str(config.CHROMA_DIR.resolve()))
 
 
 def get_collection(create: bool = True):

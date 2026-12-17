@@ -1,8 +1,8 @@
 """Orchestration of the whole RAG pipeline (ingestion + question answering)."""
 from rag import config, embeddings, vectorstore
-from rag.agent import retrieve_with_agent
+from rag.agent import agentic_answer
 from rag.chunking import chunk_documents
-from rag.generation import build_prompt, cited_ranks, generate_answer, is_refusal
+from rag.generation import cited_ranks, is_refusal
 from rag.loader import load_documents
 from rag.preprocess import preprocess_documents
 
@@ -32,14 +32,16 @@ def ingest(corpus_dir=None, rebuild: bool = True) -> dict:
 
 
 def ask(question: str, k: int | None = None, api_key: str | None = None) -> dict:
-    """Steps 6 to 8: agentic retrieval -> augment -> generate."""
-    chunks, agent_trace = retrieve_with_agent(question, k, api_key)
-    best = chunks[0]["score"] if chunks else 0.0
+    """Steps 6 to 8: retrieve evidence, let the agent choose, and answer."""
+    result = agentic_answer(question, k, api_key)
+    chunks = result["chunks"]
+    agent_trace = result["agent_trace"]
+    best = max((chunk["score"] for chunk in chunks), default=0.0)
     if not chunks or best < config.MIN_SCORE:
         return {"answer": REFUSAL_MESSAGE, "refused": True, "chunks": chunks,
                 "sources": [], "prompt": "", "agent_trace": agent_trace}
 
-    answer, prompt = generate_answer(question, chunks, api_key)
+    answer, prompt = result["answer"], result["prompt"]
     if is_refusal(answer):
         return {"answer": REFUSAL_MESSAGE, "refused": True, "chunks": chunks,
                 "sources": [], "prompt": prompt, "agent_trace": agent_trace}
