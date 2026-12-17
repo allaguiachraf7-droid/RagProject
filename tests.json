@@ -1,0 +1,17 @@
+[
+  {"id": "T1", "type": "explicite",
+   "question": "How many parallel attention heads does the base Transformer model use?",
+   "expected": "8 heads (to verify in attention_is_all_you_need.pdf)"},
+  {"id": "T2", "type": "explicite",
+   "question": "What BLEU score did the big Transformer reach on the WMT 2014 English-to-German task?",
+   "expected": "28.4 BLEU (to verify in attention_is_all_you_need.pdf)"},
+  {"id": "T3", "type": "multi-passages",
+   "question": "How do Sentence-BERT and DPR each produce vectors used to compare texts?",
+   "expected": "SBERT: siamese BERT networks with pooling; DPR: two BERT encoders (question/passage) scored by dot product (to verify)"},
+  {"id": "T4", "type": "reformulation",
+   "question": "Combien de têtes d'attention en parallèle le Transformer de base emploie-t-il ?",
+   "expected": "8 têtes (même réponse que T1, question reformulée en français)"},
+  {"id": "T5", "type": "absente",
+   "question": "What accuracy does GPT-4 reach on the MMLU benchmark?",
+   "expected": "Refusal expected (not in the corpus; verify by searching the PDFs)"}
+]
